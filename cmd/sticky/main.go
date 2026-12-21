@@ -16,8 +16,9 @@ import (
 
 const usage = `sticky — git profile switcher
 
-  sticky                 open the Picker (switch, add, delete)
+  sticky                 open the Picker (switch, add, edit, delete)
   sticky <name>          switch to a Profile directly
+  sticky edit <name>     edit a Profile (blank token keeps the saved one)
   sticky current         print the Active Profile
   sticky list            list Profiles
   sticky import-gh [name] add your current gh login as a Profile
@@ -78,6 +79,11 @@ func run(args []string) error {
 			}
 			fmt.Printf("%s %-20s %-7s %s@%s\n", mark, p.Name, p.Provider, p.Username, p.Host)
 		}
+	case "edit":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: sticky edit <name>")
+		}
+		return tui.RunEdit(args[1])
 	case "init":
 		return setup.Init(os.Stdout)
 	case "import-gh":

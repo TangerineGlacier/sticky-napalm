@@ -81,3 +81,37 @@ func TestPickerSwitchAddDelete(t *testing.T) {
 		t.Fatal(m.View())
 	}
 }
+
+func TestPickerEditActiveProfile(t *testing.T) {
+	env(t)
+	p := store.Profile{Name: "Work", Provider: store.GitHub, Host: "github.com", Username: "me", CommitName: "Me", Email: "me@x.io"}
+	if err := store.Add(p, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitident.Switch(p); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := New()
+	m.Update(key("e"))
+	if m.mode != formMode || m.inputs[fUser].Value() != "me" || !strings.Contains(m.View(), "Editing Work") {
+		t.Fatalf("edit form not pre-filled:\n%s", m.View())
+	}
+	// Change only identity fields so no token check (network) is needed.
+	m.inputs[fCommitName].SetValue("Me New")
+	m.inputs[fEmail].SetValue("new@x.io")
+	m.setFocus(fToken)
+	_, cmd := m.Update(key("enter"))
+	if cmd == nil {
+		t.Fatalf("no save cmd: %s", m.err)
+	}
+	m.Update(cmd())
+	if !strings.Contains(m.View(), "Updated Work") {
+		t.Fatal(m.View())
+	}
+	if n, e := gitident.GlobalIdentity(); n != "Me New" || e != "new@x.io" {
+		t.Fatalf("active identity not refreshed: %q %q", n, e)
+	}
+	if tok, _ := store.Token("Work"); tok != "tok" {
+		t.Fatalf("token should be kept, got %q", tok)
+	}
+}

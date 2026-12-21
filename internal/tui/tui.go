@@ -1,4 +1,4 @@
-// Package tui is the Picker: list, Switch, add and delete Profiles.
+// Package tui is the Picker: list, Switch, add, edit and delete Profiles.
 package tui
 
 import (
@@ -61,6 +61,7 @@ type Model struct {
 	inputs   [nFields]textinput.Model
 	provider store.Provider
 	focus    int
+	editing  *store.Profile // the Profile being edited; nil when adding
 
 	busyText string
 	Switched bool // a Switch happened before quitting
@@ -69,6 +70,7 @@ type Model struct {
 type savedMsg struct {
 	name      string
 	activated bool
+	edited    bool
 	err       error
 }
 type prefillMsg struct{ login, token string }
@@ -147,6 +149,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.mode, m.err = listMode, ""
 		m.status = "Added " + msg.name + "."
+		if msg.edited {
+			m.status = "Updated " + msg.name + "."
+		}
 		if msg.activated {
 			m.status += " It is now the active profile."
 			m.Switched = true
@@ -186,7 +191,12 @@ func (m *Model) updateList(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.active = p.Name
 		return m, tea.Quit
 	case "a":
-		return m, m.openForm()
+		return m, m.openForm(nil)
+	case "e":
+		if len(m.profiles) > 0 {
+			p := m.profiles[m.cursor]
+			return m, m.openForm(&p)
+		}
 	case "d":
 		if len(m.profiles) > 0 {
 			m.mode = confirmMode
@@ -216,8 +226,10 @@ func (m *Model) updateConfirm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) openForm() tea.Cmd {
+// openForm opens the add form, or the edit form pre-filled with *edit.
+func (m *Model) openForm(edit *store.Profile) tea.Cmd {
 	m.mode, m.err, m.status = formMode, "", ""
+	m.editing = edit
 	m.provider = store.GitHub
 	m.focus = fName
 	for i := range m.inputs {
@@ -236,6 +248,17 @@ func (m *Model) openForm() tea.Cmd {
 	m.inputs[fCommitName].SetValue(name)
 	if len(m.profiles) == 0 {
 		m.inputs[fEmail].SetValue(email)
+	}
+	if edit != nil {
+		m.provider = edit.Provider
+		m.inputs[fName].SetValue(edit.Name)
+		m.inputs[fHost].SetValue(edit.Host)
+		m.inputs[fUser].SetValue(edit.Username)
+		m.inputs[fCommitName].SetValue(edit.CommitName)
+		m.inputs[fEmail].SetValue(edit.Email)
+		m.inputs[fToken].Placeholder = "blank keeps the saved token"
+		m.inputs[fName].Focus()
+		return textinput.Blink
 	}
 	m.inputs[fName].Focus()
 	if len(m.profiles) == 0 {
@@ -309,13 +332,16 @@ func (m *Model) submit() tea.Cmd {
 		m.err = err.Error()
 		return nil
 	}
-	if token == "" {
+	if token == "" && m.editing == nil {
 		m.err = "token is required"
 		return nil
 	}
-	if _, ok := store.Find(m.profiles, p.Name); ok {
+	if q, ok := store.Find(m.profiles, p.Name); ok && (m.editing == nil || !strings.EqualFold(q.Name, m.editing.Name)) {
 		m.err = fmt.Sprintf("a profile named %q already exists", p.Name)
 		return nil
+	}
+	if m.editing != nil {
+		return m.submitEdit(*m.editing, p, token)
 	}
 	m.mode, m.err = busyMode, ""
 	m.busyText = "Checking token with " + p.Host + "…"
@@ -334,6 +360,44 @@ func (m *Model) submit() tea.Cmd {
 			return savedMsg{name: p.Name, activated: true}
 		}
 		return savedMsg{name: p.Name}
+	}
+}
+
+// submitEdit saves changes to old. The token is checked again when a new one
+// is entered or when the account it must belong to changed; if old is the
+// Active Profile, git's global identity is updated to match.
+func (m *Model) submitEdit(old, p store.Profile, token string) tea.Cmd {
+	recheck := token != "" || p.Provider != old.Provider ||
+		!strings.EqualFold(p.Host, old.Host) || !strings.EqualFold(p.Username, old.Username)
+	wasActive := strings.EqualFold(old.Name, m.active)
+	m.mode, m.err = busyMode, ""
+	m.busyText = "Saving…"
+	if recheck {
+		m.busyText = "Checking token with " + p.Host + "…"
+	}
+	return func() tea.Msg {
+		if recheck {
+			t := token
+			if t == "" {
+				saved, err := store.Token(old.Name)
+				if err != nil {
+					return savedMsg{err: fmt.Errorf("no saved token to check — enter one: %w", err)}
+				}
+				t = saved
+			}
+			if err := verify.Token(p, t); err != nil {
+				return savedMsg{err: err}
+			}
+		}
+		if err := store.Update(old.Name, p, token); err != nil {
+			return savedMsg{err: err}
+		}
+		if wasActive {
+			if err := gitident.Switch(p); err != nil {
+				return savedMsg{name: p.Name, edited: true, err: err}
+			}
+		}
+		return savedMsg{name: p.Name, edited: true}
 	}
 }
 
@@ -362,9 +426,12 @@ func (m *Model) View() string {
 		if m.mode == confirmMode {
 			b.WriteString(errSty.Render(fmt.Sprintf("Delete %s and its Keychain token? y/N", m.profiles[m.cursor].Name)) + "\n")
 		} else {
-			b.WriteString(dim.Render("↑/↓ move · enter switch · a add · d delete · q quit") + "\n")
+			b.WriteString(dim.Render("↑/↓ move · enter switch · a add · e edit · d delete · q quit") + "\n")
 		}
 	case formMode, busyMode:
+		if m.editing != nil {
+			b.WriteString(dim.Render("Editing "+m.editing.Name) + "\n")
+		}
 		var f strings.Builder
 		for i := 0; i < nFields; i++ {
 			lab := labelSt.Render(labels[i])
@@ -396,10 +463,25 @@ func (m *Model) View() string {
 }
 
 // Run opens the Picker and reports whether a Switch happened.
-func Run() (bool, error) {
+func Run() (bool, error) { return run("") }
+
+// RunEdit opens the Picker straight on the edit form for the named Profile.
+func RunEdit(name string) error {
+	_, err := run(name)
+	return err
+}
+
+func run(edit string) (bool, error) {
 	m, err := New()
 	if err != nil {
 		return false, err
+	}
+	if edit != "" {
+		p, ok := store.Find(m.profiles, edit)
+		if !ok {
+			return false, fmt.Errorf("no profile named %q", edit)
+		}
+		m.openForm(&p)
 	}
 	final, err := tea.NewProgram(m).Run()
 	if err != nil {

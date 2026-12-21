@@ -143,6 +143,70 @@ func Add(p Profile, token string) error {
 	return save(append(ps, p))
 }
 
+// Update replaces the Profile named oldName with p. An empty token keeps the
+// saved one. Renaming moves the Keychain token and, if p is the Active
+// Profile, the active file with it.
+func Update(oldName string, p Profile, token string) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	ps, err := Load()
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i, q := range ps {
+		if strings.EqualFold(q.Name, oldName) {
+			idx, oldName = i, q.Name
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("no profile named %q", oldName)
+	}
+	for i, q := range ps {
+		if i != idx && strings.EqualFold(q.Name, p.Name) {
+			return fmt.Errorf("a profile named %q already exists", p.Name)
+		}
+	}
+	token = strings.TrimSpace(token)
+	renamed := p.Name != oldName
+	if renamed {
+		old, err := keyring.Get(keychainService, oldName)
+		if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+			return fmt.Errorf("reading Keychain token: %w", err)
+		}
+		if token == "" {
+			token = old
+		}
+		if token == "" {
+			return errors.New("no saved token to carry over — enter one")
+		}
+		// Delete before Set so a case-only rename works whether or not the
+		// Keychain treats account names case-sensitively.
+		if err := keyring.Delete(keychainService, oldName); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+			return fmt.Errorf("moving Keychain token: %w", err)
+		}
+		if err := keyring.Set(keychainService, p.Name, token); err != nil {
+			if old != "" {
+				_ = keyring.Set(keychainService, oldName, old)
+			}
+			return fmt.Errorf("saving token to Keychain: %w", err)
+		}
+	} else if token != "" {
+		if err := keyring.Set(keychainService, p.Name, token); err != nil {
+			return fmt.Errorf("saving token to Keychain: %w", err)
+		}
+	}
+	ps[idx] = p
+	if err := save(ps); err != nil {
+		return err
+	}
+	if a, _ := ActiveName(); strings.EqualFold(a, oldName) {
+		return SetActive(p)
+	}
+	return nil
+}
+
 // Delete removes a Profile and its Keychain token. Deleting the Active
 // Profile leaves no Active Profile.
 func Delete(name string) error {
